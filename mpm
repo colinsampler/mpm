@@ -1,0 +1,171 @@
+#!/bin/bash
+
+set -euo pipefail
+
+STORE="$HOME/.mpm"
+mkdir -p "$STORE"
+
+die() {
+  local error_msg="$1"
+  echo "Error: $error_msg" >&2
+  exit 1
+}
+
+text_read() {
+  local prompt="$1"
+  local reply
+  echo "$prompt" >&2
+  IFS= read -r reply
+  echo -n "$reply"
+}
+
+secret_read() {
+  local prompt="$1"
+  local reply
+  echo "$prompt" >&2
+  IFS= read -r -s reply
+  echo -n "$reply"
+}
+
+encrypt_raw() {
+  local master_pass="$1"
+  gpg --symmetric --batch --yes --passphrase "$master_pass"
+}
+
+decrypt_raw() {
+  local master_pass="$1"
+  gpg --decrypt --batch --yes --passphrase "$master_pass" 2>/dev/null
+}
+
+create_new_service_file() {
+  local service_name="$1"
+  local master_pass="$2"
+
+  # based on this https://en.wikipedia.org/wiki/Base64#Alphabet
+  echo "$service_name" | encrypt_raw "$master_pass" | base64 | tr -d '\n' | tr '+/' '-_'
+}
+
+generate_password() {
+  local yn_digits="$1"
+  local yn_lowerletters="$2"
+  local yn_upperletters="$3"
+  local yn_specialchars="$4"
+  local pass_length="$5"
+
+  local chars=''
+
+  [[ "$yn_digits" == 'y' ]] && chars+='0123456789'
+  [[ "$yn_lowerletters" == 'y' ]] && chars+='abcdefghijklmnopqrstuvwxyz'
+  [[ "$yn_upperletters" == 'y' ]] && chars+='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  [[ "$yn_specialchars" == 'y' ]] && chars+="$(printf "%q" '!@#$%^&*()_=+[]{}<>?-')"
+
+  [[ -z "$chars" ]] && die "No character sets selected"
+
+  local charslen="${#chars}"
+
+  seq 1 $pass_length | \
+    while read -r _
+      do
+        echo ${chars:$((RANDOM % charslen)):1}
+      done | \
+    tr -d '\n'
+}
+
+mpm_create() {
+  local service_name=$(secret_read "Service name:")
+
+  local yn_digits="$(text_read "Digits? (y/n):")"
+  local yn_lowerletters="$(text_read "Lowercase? (y/n):")"
+  local yn_upperletters="$(text_read "Uppercase? (y/n):")"
+  local yn_specialchars="$(text_read "Special chars? (y/n):")"
+  local pass_length="$(text_read "Password length:")"
+  local master_pass="$(secret_read "Master password:")"
+
+  if echo "$(read_services_names "$master_pass")" | grep -Eq "^$service_name:"; then
+    die "Service already exists, choose different name or old one delete first and create it again"
+  fi
+
+  local pass="$(generate_password "$yn_digits" "$yn_lowerletters" "$yn_upperletters" "$yn_specialchars" "$pass_length")"
+  local file="$STORE/$(create_new_service_file "$service_name" "$master_pass")"
+  echo "$pass" | encrypt_raw "$master_pass" >"$file"
+
+  echo "Password created, ready to paste"
+  echo -n "$pass" | pbcopy
+}
+
+mpm_add() {
+  local service_name=$(secret_read "Service name")
+  local pass=$(secret_read "Password")
+  local master_pass=$(secret_read "Master password")
+
+  if echo "$(read_services_names "$master_pass")" | grep -Eq "^$service_name:"; then
+    die "Service already exists, choose different name or old one delete first and create it again"
+  fi
+
+  file="$STORE/$(create_new_service_file "$service_name" "$master_pass")"
+  echo -n "$pass" | encrypt_raw "$master_pass" >"$file"
+
+  echo "Password stored, ready to paste"
+  echo -n "$pass" | pbcopy
+}
+
+mpm_delete() {
+  local service_name=$(secret_read "Service name")
+  local master_pass=$(secret_read "Master password")
+
+  local file="$(read_services_names "$master_pass" | grep "^${service_name}:" | cut -d':' -f2)"
+  [[ -f "$file" ]] || die "Service not found"
+
+  decrypt_raw "$master_pass" <"$file" >/dev/null || die "Wrong master password"
+  rm -f "$file"
+
+  echo "Password deleted"
+}
+
+mpm_read() {
+  local service_name=$(secret_read "Service name")
+  local master_pass=$(secret_read "Master password")
+
+  local file="$(read_services_names "$master_pass" | grep "^${service_name}:" | cut -d':' -f2)"
+  [[ -f "$file" ]] || die "Service not found"
+
+  pass=$(decrypt_raw "$master_pass" <"$file") || die "Wrong master password"
+  echo -n "$pass" | pbcopy
+
+  echo "Password read, ready to paste"
+}
+
+read_services_names() {
+  local master_pass="$1"
+
+  local services_count=$(find ~/.mpm -type f 2>/dev/null | wc -l)
+
+  if [[ $services_count -lt 1 ]]; then
+    return 0
+  fi
+
+  for b64_service_name in "$STORE"/*; do
+    encr_service_name=$(basename "$b64_service_name" | base64 --decode)
+    decr_service_name=$(echo -n "$encr_service_name" | decrypt_raw "$master_pass") || die "Wrong master password"
+    echo "$decr_service_name:$b64_service_name"
+  done
+}
+
+mpm_list() {
+  master_pass=$(secret_read "Master password")
+  read_services_names "$master_pass" | cut -d':' -f1
+}
+
+subcommand="${1:-}"
+
+case "$subcommand" in
+  create) mpm_create ;;
+  add)    mpm_add ;;
+  delete) mpm_delete ;;
+  read)   mpm_read ;;
+  list)   mpm_list ;;
+  *)
+    echo "Usage: mpm {create|add|delete|read|list}"
+    exit 1
+    ;;
+esac
